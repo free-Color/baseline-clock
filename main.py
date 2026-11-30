@@ -1,16 +1,284 @@
-# This is a sample Python script.
+"""主文件：一屏看清五个指数现在的"贵不贵、值不值得等"。
 
-# Press Shift+F10 to execute it or replace it with your code.
-# Press Double Shift to search everywhere for classes, files, tool windows, actions, and settings.
+对每个指数（口径与各自 *_triangles.py / deanchor.py 完全一致）算四个读数：
+
+    基线年化     大底对数线性拟合的斜率（沪深300 为债锚本身的年化抬升速度）
+    历史分位     当前「价格 / 基线 − 1」在过去全部交易日中的百分位，越低越便宜
+    多久追上     价格原地不动，基线要涨多久才追上现价
+    两年期望年化  假设两年内价格回到基线：
+
+                     exp = ((1 + 年化)^2 / (1 + 较基线))^(1/2) − 1
+
+                 也就是 (1 + 年化) / √(1 + 较基线) − 1。
+                 两个读数是同一件事的两种说法：追平 ≤ 2 年 ⇔ 期望年化 ≥ 0。
+
+数据不重复抓取：直接复用各子脚本的 load() / fill_live()，因此联网更新、盘中顺延、
+断网回退本地 CSV 的行为与单独运行子脚本一致；子脚本的画图、写 CSV 都不执行。
+
+运行：python main.py
+输出：终端一张表 + 同目录 指数总表.csv（方便日后对比）
+
+输出编码跟随下游：被重定向/接管道时用控制台代码页（PowerShell 5.1、PyCharm
+运行窗口按它解码），DSH 会话里用 UTF-8；想强制指定就设 PYTHONIOENCODING。
+
+注意：期望年化假设价格在两年内完全回到基线，是横向比较的刻度，不是收益预测。
+"""
+import csv
+import importlib.util
+import math
+import os
+import sys
+import unicodedata
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+OUT_CSV = BASE / "指数总表.csv"
+HORIZON = 2.0          # 期望年化的时间跨度（年）
+CS300_HIST = BASE / "沪深300" / "hist_csi.csv"
+CS300_K = 1.4437
+CS300_START = "2005-01-04"
 
 
-def print_hi(name):
-    # Use a breakpoint in the code line below to debug your script.
-    print(f'Hi, {name}')  # Press Ctrl+F8 to toggle the breakpoint.
+# ------------------------------------------------------------------ 工具
+def _import(name, rel):
+    """按文件路径导入子脚本；不会执行其 main()（各脚本都有 __main__ 守卫）。"""
+    spec = importlib.util.spec_from_file_location(name, BASE / rel)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod          # 让 dataclass/typing 之类能回头找模块
+    spec.loader.exec_module(mod)
+    return mod
 
 
-# Press the green button in the gutter to run the script.
-if __name__ == '__main__':
-    print_hi('PyCharm')
+def years(a, b):
+    return (b - a).days / 365.25
 
-# See PyCharm help at https://www.jetbrains.com/help/pycharm/
+
+def fit_line(xs, ys):
+    n = len(xs)
+    sx, sy = sum(xs), sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    b = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+    return (sy - b * sx) / n, b
+
+
+def cagr(first, last, span_years):
+    if first <= 0 or span_years <= 0:
+        return 0.0
+    return (last / first) ** (1.0 / span_years) - 1.0
+
+
+def expect_2y(ann, gap):
+    """两年内价格回到基线时的年化收益率（ann、gap 都是小数比率）。"""
+    return ((1.0 + ann) ** HORIZON / (1.0 + gap)) ** (1.0 / HORIZON) - 1.0
+
+
+# ------------------------------------------------------------------ 五个指数
+def analyze_triangle(mod, name, code, kind, scale):
+    """按子脚本自己的规则（拟合用哪些低点、分位从哪天起算）算读数。"""
+    if kind == "cni":                       # 国证：load() 给 2 元组，自己再顺延
+        data, live = mod.fill_live(mod.load())
+        series = [(d, v) for d, v in data]
+    else:                                   # 标普：load() 已含 fill_live，返回 4 元组
+        rows, live = mod.load()
+        series = [(d, tr * scale) for d, _nav, _cum, tr in rows]
+
+    t0 = series[0][0]
+    last_date, last_close = series[-1]
+    close = dict(series)
+
+    lows = getattr(mod, "FIT_LOWS", None) or [d for d, k in mod.TURNS if k == "low"]
+    pct_start = datetime.strptime(lows[0] if getattr(mod, "FIT_LOWS", None)
+                                  else mod.TURNS[0][0], "%Y-%m-%d")
+
+    xs = [years(t0, datetime.strptime(d, "%Y-%m-%d")) for d in lows]
+    ys = [math.log(close[datetime.strptime(d, "%Y-%m-%d")]) for d in lows]
+    a, b = fit_line(xs, ys)
+    ann = math.exp(b) - 1.0
+
+    def line_at(d):
+        return math.exp(a + b * years(t0, d))
+
+    line_today = line_at(last_date)
+    gap = last_close / line_today - 1.0
+
+    dev_hist = [v / line_at(d) - 1.0 for d, v in series if d >= pct_start]
+    pct = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
+
+    t_years = math.log(last_close / line_today) / b if last_close > line_today else 0.0
+
+    return {
+        "name": name, "code": code, "date": last_date.date(), "price": last_close,
+        "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
+        "expect": expect_2y(ann, gap), "live": live,
+        "note": "", "prec": 0,
+    }
+
+
+def analyze_cs300():
+    """沪深300 债锚：锚 = 1000 ×(债基/1000)^1.4437，年化取锚自身的抬升速度。"""
+    mod = _import("deanchor", Path("沪深300") / "deanchor.py")
+    rows = None
+    if CS300_HIST.exists():
+        cached = []
+        with CS300_HIST.open(encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                try:
+                    cached.append((r["date"], float(r["tr"]), float(r["bond"])))
+                except (ValueError, KeyError):
+                    continue
+        # 缓存够新（含周末，最多 4 个自然日）就不再联网；否则重抓，失败了才回退
+        if cached and (date.today() - date.fromisoformat(cached[-1][0])).days <= 4:
+            rows = cached
+    if rows is None:
+        try:
+            rows = mod.load_all()
+            with CS300_HIST.open("w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["date", "tr", "bond"])
+                w.writerows((d, f"{t:.4f}", f"{b:.4f}") for d, t, b in rows)
+        except Exception as e:                                   # noqa: BLE001
+            if not CS300_HIST.exists():
+                raise SystemExit(f"沪深300 取数失败且无本地缓存：{e}") from e
+            print(f"[警告] 中证接口失败（{type(e).__name__}），改用本地 hist_csi.csv")
+            with CS300_HIST.open(encoding="utf-8-sig") as f:
+                rows = [(r["date"], float(r["tr"]), float(r["bond"])) for r in csv.DictReader(f)]
+
+    base = next((r for r in rows if r[0] >= CS300_START), rows[0])
+    tr0, bd0 = base[1], base[2]
+    norm = [(datetime.strptime(d, "%Y-%m-%d"), t / tr0 * 1000.0, b / bd0 * 1000.0)
+            for d, t, b in rows]
+    anchor = [(d, 1000.0 * (b / 1000.0) ** CS300_K) for d, _, b in norm]
+
+    d_last, trn = norm[-1][0], norm[-1][1]
+    anc = anchor[-1][1]
+    ann = cagr(1000.0, anc, years(norm[0][0], d_last))
+    gap = trn / anc - 1.0
+
+    dev_hist = [t / a - 1.0 for (_, t, _), (_, a) in zip(norm, anchor)]
+    pct = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
+
+    t_years = math.log(1.0 + gap) / math.log(1.0 + ann) if gap > 0 else 0.0
+
+    return {
+        "name": "沪深300（债锚）", "code": "H00300", "date": d_last.date(), "price": trn,
+        "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
+        "expect": expect_2y(ann, gap), "live": None,
+        "note": "锚=1000×(债基/1000)^1.4437", "prec": 0,
+    }
+
+
+# ------------------------------------------------------------------ 表格
+def _w(s):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _pad(s, width, right=False):
+    space = " " * max(0, width - _w(s))
+    return space + s if right else s + space
+
+
+def fmt_catch(r):
+    if r["gap"] <= 0:
+        return "已跌破基线"
+    months = r["catch_years"] * 12
+    when = r["date"] + timedelta(days=int(round(r["catch_years"] * 365.25)))
+    if months < 1:
+        return "不到 1 个月"
+    return f"{months:.0f} 个月（{when.strftime('%Y-%m')}）"
+
+
+# ------------------------------------------------------------------ 输出编码
+def output_encoding():
+    """挑一个与下游解码方式一致的编码，避免中文被按错的代码页解释成乱码。
+
+    Windows 上 Python 的输出一旦被重定向/接进管道，默认按系统代码页（这台机器
+    cp936）编码，而 PowerShell 5.1、PyCharm 的运行窗口也按同一个代码页解码，
+    两边一致就不会乱码；但 DSH 的工具输出按 UTF-8 解码，所以要区别对待。
+    优先级：PYTHONIOENCODING 等环境变量（调用方说了算）> 真终端 > DSH 会话
+    > Windows 控制台代码页 > UTF-8。
+    """
+    if os.environ.get("PYTHONIOENCODING") or os.environ.get("PYTHONUTF8"):
+        return None                                   # 调用方已指定编码，沿用
+    if sys.stdout is None or sys.stdout.isatty():
+        return None                                   # 真终端：走 Unicode 控制台通道
+    if os.name != "nt" or os.environ.get("DSH_SHELL"):
+        return "utf-8"
+    try:
+        import ctypes
+        cp = int(ctypes.windll.kernel32.GetConsoleOutputCP())
+    except Exception:                                 # noqa: BLE001
+        return "utf-8"
+    return "utf-8" if cp in (0, 65001) else f"cp{cp}"
+
+
+def main():
+    enc = output_encoding()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if enc:
+                stream.reconfigure(encoding=enc, errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
+        except Exception:                             # noqa: BLE001
+            pass
+
+    specs = [
+        ("国证价值100", "980081", Path("价值100") / "value100_triangles.py", "cni", 1.0),
+        ("国证成长100", "980080", Path("成长100") / "growth100_triangles.py", "cni", 1.0),
+        ("标普大盘红利", "SPCLLHCP", Path("标普大盘红利") / "spc50_triangles.py", "tr", 1000.0),
+        ("标普红利机会", "SPCSCDVP", Path("标普红利机会") / "spdiv_triangles.py", "tr", 1000.0),
+    ]
+
+    results = []
+    for i, (name, code, rel, kind, scale) in enumerate(specs):
+        mod = _import(f"_idx{i}", rel)
+        results.append(analyze_triangle(mod, name, code, kind, scale))
+    results.append(analyze_cs300())
+
+    head = ["指数", "代码", "数据截至", "现价", "基线年化", "较基线", "历史分位",
+            "多久追上", "两年期望年化"]
+    rows = []
+    for r in results:
+        rows.append([
+            r["name"], r["code"], r["date"].isoformat(), f"{r['price']:,.0f}",
+            f"{r['ann']:+.1%}", f"{r['gap']:+.1%}", f"{r['pct']:.0f}%",
+            fmt_catch(r), f"{r['expect']:+.1%}",
+        ])
+
+    widths = [max(_w(h), *(_w(row[i]) for row in rows)) for i, h in enumerate(head)]
+    left = {0, 1, 2, 7}
+    line = "─" * (sum(w + 2 for w in widths) + 1)
+
+    print()
+    print(f"  五个指数一览（截至 {max(r['date'] for r in results)}）")
+    print(line)
+    print(_pad("", 1) + "  ".join(
+        _pad(h, widths[i], right=i not in left) for i, h in enumerate(head)))
+    print(line)
+    for row in rows:
+        print(_pad("", 1) + "  ".join(
+            _pad(v, widths[i], right=i not in left) for i, v in enumerate(row)))
+    print(line)
+    print("  分位越低越便宜（偏离历史区间的相对位置）；基线年化是拟合出来的，会随新低点小幅漂移。")
+    print("  两年期望年化 = (1+年化)/√(1+较基线) − 1，即「假设两年内价格回到基线」的复合年化；")
+    print("  它与「多久追上」同源：追平 ≤ 2 年 ⇔ 期望年化 ≥ 0。沪深300 的基线是债锚，年化取锚抬升速度。")
+
+    live_note = [f"{r['name']}：盘中/成交价顺延" for r in results if r["live"]]
+    if live_note:
+        print("  " + "；".join(live_note) + "  ← 收盘后以日线/净值为准")
+
+    with OUT_CSV.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["date", "name", "code", "price", "baseline_ann", "vs_baseline",
+                    "percentile", "catch_years", "expect_2y"])
+        for r in results:
+            w.writerow([r["date"], r["name"], r["code"], f"{r['price']:.2f}",
+                        f"{r['ann']:.6f}", f"{r['gap']:.6f}", f"{r['pct']:.1f}",
+                        f"{r['catch_years']:.4f}", f"{r['expect']:.6f}"])
+    print(f"\n已写入 {OUT_CSV.name}")
+
+
+if __name__ == "__main__":
+    main()
