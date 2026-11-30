@@ -5,12 +5,12 @@
     基线年化     大底对数线性拟合的斜率（沪深300 为债锚本身的年化抬升速度）
     历史分位     当前「价格 / 基线 − 1」在过去全部交易日中的百分位，越低越便宜
     多久追上     价格原地不动，基线要涨多久才追上现价
-    两年期望年化  假设两年内价格回到基线：
+    两年期望年化  假设两年内价格回到「历史 20% 分位」所在的位置：
 
-                     exp = ((1 + 年化)^2 / (1 + 较基线))^(1/2) − 1
+                     exp = ((1 + 年化)^2 × (1 + 20%分位偏离) / (1 + 较基线))^(1/2) − 1
 
-                 也就是 (1 + 年化) / √(1 + 较基线) − 1。
-                 两个读数是同一件事的两种说法：追平 ≤ 2 年 ⇔ 期望年化 ≥ 0。
+                 也就是 (1 + 年化) × √((1 + 分位偏离) / (1 + 较基线)) − 1。
+                 分位偏离取历史「价格 / 基线 − 1」序列的 20% 分位点，越低越苛刻。
 
 数据不重复抓取：直接复用各子脚本的 load() / fill_live()，因此联网更新、盘中顺延、
 断网回退本地 CSV 的行为与单独运行子脚本一致；子脚本的画图、写 CSV 都不执行。
@@ -21,7 +21,7 @@
 输出编码跟随下游：被重定向/接管道时用控制台代码页（PowerShell 5.1、PyCharm
 运行窗口按它解码），DSH 会话里用 UTF-8；想强制指定就设 PYTHONIOENCODING。
 
-注意：期望年化假设价格在两年内完全回到基线，是横向比较的刻度，不是收益预测。
+注意：期望年化假设价格在两年内回到历史 20% 分位，是横向比较的刻度，不是收益预测。
 """
 import csv
 import importlib.util
@@ -35,6 +35,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 OUT_CSV = BASE / "指数总表.csv"
 HORIZON = 2.0          # 期望年化的时间跨度（年）
+TARGET_Q = 0.20        # 期望年化的目标位置：历史偏离序列的 20% 分位
 CS300_HIST = BASE / "沪深300" / "hist_csi.csv"
 CS300_K = 1.4437
 CS300_START = "2005-01-04"
@@ -69,9 +70,20 @@ def cagr(first, last, span_years):
     return (last / first) ** (1.0 / span_years) - 1.0
 
 
-def expect_2y(ann, gap):
-    """两年内价格回到基线时的年化收益率（ann、gap 都是小数比率）。"""
-    return ((1.0 + ann) ** HORIZON / (1.0 + gap)) ** (1.0 / HORIZON) - 1.0
+def quantile(vals, q):
+    """线性插值的分位数（vals 不必有序）。q 取 0~1。"""
+    s = sorted(vals)
+    if not s:
+        return 0.0
+    pos = q * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def expect_2y(ann, gap, target_dev):
+    """两年内价格回到 target_dev 位置时的年化收益率（都是小数比率）。"""
+    return ((1.0 + ann) ** HORIZON * (1.0 + target_dev) / (1.0 + gap)) ** (1.0 / HORIZON) - 1.0
 
 
 # ------------------------------------------------------------------ 五个指数
@@ -111,8 +123,9 @@ def analyze_triangle(mod, name, code, kind, scale):
     return {
         "name": name, "code": code, "date": last_date.date(), "price": last_close,
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
-        "expect": expect_2y(ann, gap), "live": live,
-        "note": "", "prec": 0,
+        "target": quantile(dev_hist, TARGET_Q),
+        "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
+        "live": live, "note": "", "prec": 0,
     }
 
 
@@ -164,8 +177,9 @@ def analyze_cs300():
     return {
         "name": "沪深300（债锚）", "code": "H00300", "date": d_last.date(), "price": trn,
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
-        "expect": expect_2y(ann, gap), "live": None,
-        "note": "锚=1000×(债基/1000)^1.4437", "prec": 0,
+        "target": quantile(dev_hist, TARGET_Q),
+        "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
+        "live": None, "note": "锚=1000×(债基/1000)^1.4437", "prec": 0,
     }
 
 
@@ -237,7 +251,7 @@ def main():
         results.append(analyze_triangle(mod, name, code, kind, scale))
     results.append(analyze_cs300())
 
-    head = ["指数", "代码", "数据截至", "现价", "基线年化", "较基线", "历史分位",
+    head = ["指数", "代码", "数据截至\t\t", "现价\t", "基线年化  ", "较基线  ", "历史分位   ",
             "多久追上", "两年期望年化"]
     rows = []
     for r in results:
@@ -262,8 +276,8 @@ def main():
             _pad(v, widths[i], right=i not in left) for i, v in enumerate(row)))
     print(line)
     print("  分位越低越便宜（偏离历史区间的相对位置）；基线年化是拟合出来的，会随新低点小幅漂移。")
-    print("  两年期望年化 = (1+年化)/√(1+较基线) − 1，即「假设两年内价格回到基线」的复合年化；")
-    print("  它与「多久追上」同源：追平 ≤ 2 年 ⇔ 期望年化 ≥ 0。沪深300 的基线是债锚，年化取锚抬升速度。")
+    print("  两年期望年化 = (1+年化)×√((1+20%分位偏离)/(1+较基线)) − 1，即「假设两年内回到历史 20% 分位」；")
+    print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
 
     live_note = [f"{r['name']}：盘中/成交价顺延" for r in results if r["live"]]
     if live_note:
