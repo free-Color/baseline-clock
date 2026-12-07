@@ -7,7 +7,8 @@
 2019-01-03(2003) → 2021-09-13(3230) → 2022-10-31(2488)
 2022-10-31(2488) → 2026-03-12(4965) → 2026-06-30(4118，未确认)
 
-基线：7 个回撤低点的对数线性拟合（剔除 2013-06-27、2015-02-06 两个最偏离点），年化约 +10.5%。
+基线：全样本 5% 分位回归的对数直线（不挑低点，直线定在「历史上只有 5% 的交易日
+低于它」的位置），年化随全样本自洽，不再依赖挑哪几个回撤低点。
 图上另标注：当前价相对基线的偏离及其历史分位、以及「价格不动、基线多久追上现价」的被套时间。
 
 依赖：matplotlib。数据：同目录 cni_980081_daily.csv。
@@ -51,9 +52,10 @@ TURNS = [("2013-06-27", "low"), ("2015-06-12", "high"), ("2016-01-28", "low"),
          ("2018-02-02", "high"), ("2019-01-03", "low"), ("2021-09-13", "high"),
          ("2022-10-31", "low"), ("2026-03-12", "high"), ("2026-06-30", "low")]
 
-# 基线用的 7 个回撤低点（剔除两个最偏离点）
-FIT_LOWS = ["2016-01-28", "2019-01-03", "2022-10-31", "2023-12-20",
-            "2024-09-11", "2025-04-07", "2026-06-30"]
+# 基线的口径：全样本「5% 分位回归」的对数直线。
+# 旧做法是手挑 7 个回撤低点做最小二乘；现在不挑点——直线定在「历史上只有 5% 的
+# 交易日价格低于它」的位置，底部自己贴着线走。低点选谁不选谁不再改变结论。
+BASE_Q = 0.05
 
 C_LINE = "#2f5d8a"
 C_RED = "#c00000"
@@ -230,13 +232,43 @@ def years(a, b):
     return (b - a).days / 365.25
 
 
-def fit_line(xs, ys):
-    n = len(xs)
-    sx, sy = sum(xs), sum(ys)
-    sxx = sum(x * x for x in xs)
-    sxy = sum(x * y for x, y in zip(xs, ys))
-    b = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-    return (sy - b * sx) / n, b
+def fit_quantile(xs, ys, q=BASE_Q):
+    """一次项分位回归：返回 (截距 a, 斜率 b)，使残差 y − a − b·x 的 q 分位落在 0。
+
+    给定斜率，最优截距就是残差的经验 q 分位；所以只对斜率做一维搜索——
+    目标函数是凸的分段线性函数，黄金分割够用，不依赖 statsmodels。
+    """
+    def solve(b):
+        r = sorted(y - b * x for x, y in zip(xs, ys))
+        n = len(r)
+        pos = q * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        a = r[lo] + (r[hi] - r[lo]) * (pos - lo)
+        return a, sum((ri - a) * (q - (1.0 if ri < a else 0.0)) for ri in r)
+
+    lo, hi = 0.0, 0.30
+    gr = (math.sqrt(5) - 1) / 2
+    c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
+    fc, fd = solve(c)[1], solve(d)[1]
+    for _ in range(60):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - gr * (hi - lo)
+            fc = solve(c)[1]
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + gr * (hi - lo)
+            fd = solve(d)[1]
+    b = (lo + hi) / 2
+    return solve(b)[0], b
+
+
+def fit_baseline(series):
+    """series: [(date, value)] → 基线 (截距 a, 斜率 b)，x 以首日为原点（年）。"""
+    t0 = series[0][0]
+    return fit_quantile([years(t0, d) for d, _ in series],
+                        [math.log(v) for _, v in series])
 
 
 def main():
@@ -247,8 +279,7 @@ def main():
     cur_tag = "｜盘中" if (live and live["intraday"]) else ""
 
     # 校验关键日期是否都在数据里（数据被截断时给出明确提示，而不是 KeyError）
-    need = [dt.strptime(d, "%Y-%m-%d") for d, _ in TURNS] + \
-           [dt.strptime(d, "%Y-%m-%d") for d in FIT_LOWS]
+    need = [dt.strptime(d, "%Y-%m-%d") for d, _ in TURNS]
     missing = [d.date().isoformat() for d in need if d not in close]
     if missing:
         raise SystemExit(f"数据缺少这些日期：{missing}\n请删除 {CSV_PATH} 后重跑，让它重新联网抓取。")
@@ -257,11 +288,8 @@ def main():
     for ds, kind in TURNS:
         d = dt.strptime(ds, "%Y-%m-%d")
         turns.append((d, close[d], kind))
-    bottoms = [t for t in turns if t[2] == "low"]
 
-    xs = [years(t0, dt.strptime(d, "%Y-%m-%d")) for d in FIT_LOWS]
-    ys = [math.log(close[dt.strptime(d, "%Y-%m-%d")]) for d in FIT_LOWS]
-    a, b = fit_line(xs, ys)
+    a, b = fit_baseline(data)
     ann = (math.exp(b) - 1) * 100
 
     def line_at(d):
@@ -272,8 +300,8 @@ def main():
     drop_to_line = (line_today / last_close - 1) * 100
 
     # 距离基线（偏离）的历史百分位：逐日算 价格/基线−1，看当前值排在历史的第几百分位
-    # 起点用第一个拟合低点（2016-01），避免把基线外推段也算进分布
-    pct_start = dt.strptime(FIT_LOWS[0], "%Y-%m-%d")
+    # 起点用样本首日（基线本身就是全样本 5% 分位，不挑点，也就没有「拟合起点」）
+    pct_start = data[0][0]
     dev_hist = [(v / line_at(d) - 1) * 100 for d, v in data if d >= pct_start]
     pct_rank = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
     dev_min, dev_max = min(dev_hist), max(dev_hist)
@@ -305,7 +333,7 @@ def main():
     x_fit_l = max(x_left, dt(2012, 12, 31))
     ax.plot([x_fit_l, x_right], [line_at(x_fit_l), line_at(x_right)], color=C_FIT, lw=2.3,
             zorder=4, solid_capstyle="round",
-            label=f"7 个低点的对数线性拟合（年化 +{ann:.1f}%）")
+            label=f"5% 分位基线（全样本分位回归，年化 +{ann:.1f}%）")
 
     for d, v, kind in turns:
         if kind == "low":

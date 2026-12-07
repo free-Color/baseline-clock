@@ -6,6 +6,8 @@
 2024-02-05(4153) → 2026-06-22(17204) → 2028-04-20(约7527，推演：再跌 2.4 年、−20%)
 
 依赖：matplotlib（自带 numpy）。数据：同目录 cni_980080_daily.csv，缺失时自动从国证指数网抓取。
+基线：全样本 5% 分位回归的对数直线（不挑低点，直线定在「历史上只有 5% 的交易日
+低于它」的位置），与价值100/标普红利/标普全球医疗同口径。
 运行：python growth100_triangles.py
 输出：同目录 成长100_三角形周期与推演.png / .pdf
 图上另标注：当前点位相对基线的偏离、以及该偏离在历史中的百分位（越低越便宜）。
@@ -43,6 +45,10 @@ plt.rcParams.update({
 TURNS = [("2013-06-25", "low"), ("2015-06-12", "high"), ("2019-01-03", "low"),
          ("2021-09-15", "high"), ("2024-02-05", "low"), ("2026-06-22", "high")]
 PROJ_DAYS = float(2.4 * 365.25)   # 再跌两年
+
+# 基线的口径：全样本「5% 分位回归」的对数直线（旧做法是拿三个大底做最小二乘）。
+# 现在不挑点——直线定在「历史上只有 5% 的交易日价格低于它」的位置。
+BASE_Q = 0.05
 
 C_LINE = "#2f5d8a"
 C_RED = "#c00000"
@@ -212,15 +218,43 @@ def years(a, b):
     return (b - a).days / 365.25
 
 
-def fit_line(xs, ys):
-    """最小二乘 y = a + b*x（这里 y = ln(close)）。"""
-    n = len(xs)
-    sx = sum(xs)
-    sy = sum(ys)
-    sxx = sum(x * x for x in xs)
-    sxy = sum(x * y for x, y in zip(xs, ys))
-    b = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-    return (sy - b * sx) / n, b
+def fit_quantile(xs, ys, q=BASE_Q):
+    """一次项分位回归：返回 (截距 a, 斜率 b)，使残差 y − a − b·x 的 q 分位落在 0。
+
+    给定斜率，最优截距就是残差的经验 q 分位；所以只对斜率做一维搜索——
+    目标函数是凸的分段线性函数，黄金分割够用，不依赖 statsmodels。
+    """
+    def solve(b):
+        r = sorted(y - b * x for x, y in zip(xs, ys))
+        n = len(r)
+        pos = q * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        a = r[lo] + (r[hi] - r[lo]) * (pos - lo)
+        return a, sum((ri - a) * (q - (1.0 if ri < a else 0.0)) for ri in r)
+
+    lo, hi = 0.0, 0.30
+    gr = (math.sqrt(5) - 1) / 2
+    c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
+    fc, fd = solve(c)[1], solve(d)[1]
+    for _ in range(60):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - gr * (hi - lo)
+            fc = solve(c)[1]
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + gr * (hi - lo)
+            fd = solve(d)[1]
+    b = (lo + hi) / 2
+    return solve(b)[0], b
+
+
+def fit_baseline(series):
+    """series: [(date, value)] → 基线 (截距 a, 斜率 b)，x 以首日为原点（年）。"""
+    t0 = series[0][0]
+    return fit_quantile([years(t0, d) for d, _ in series],
+                        [math.log(v) for _, v in series])
 
 
 def main():
@@ -236,11 +270,8 @@ def main():
         d = datetime.strptime(ds, "%Y-%m-%d")
         v = next(c for dd, c in data if dd == d)
         turns.append((d, v, kind))
-    bottoms = [t for t in turns if t[2] == "low"]
 
-    xs = [years(t0, t[0]) for t in bottoms]
-    ys = [math.log(t[1]) for t in bottoms]
-    a, b = fit_line(xs, ys)
+    a, b = fit_baseline(data)
     ann = (math.exp(b) - 1) * 100
 
     def line_at(d):
@@ -250,8 +281,8 @@ def main():
     gap = (last_close / line_today - 1) * 100
 
     # 偏离的历史分位：逐日算「价格/基线−1」，看当前偏离排在历史的第几百分位（越低越便宜）
-    # 起点取第一个拟合低点（2013-06），不把基线在数据之前的推演段算进分布
-    pct_start = datetime.strptime(TURNS[0][0], "%Y-%m-%d")
+    # 起点取样本首日（基线本身就是全样本 5% 分位，没有「拟合起点」）
+    pct_start = data[0][0]
     dev_hist = [(v / line_at(d) - 1) * 100 for d, v in data if d >= pct_start]
     pct_rank = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
     dev_min, dev_max = min(dev_hist), max(dev_hist)
@@ -290,7 +321,7 @@ def main():
     x_fit_l = max(x_left, datetime(2012, 12, 31))
     ax.plot([x_fit_l, x_right], [line_at(x_fit_l), line_at(x_right)], color=C_FIT, lw=2.3,
             zorder=4, solid_capstyle="round",
-            label=f"三个大底的对数线性拟合（年化 +{ann:.1f}%）")
+            label=f"5% 分位基线（全样本分位回归，年化 +{ann:.1f}%）")
 
     # 转折点
     for d, v, kind in turns:

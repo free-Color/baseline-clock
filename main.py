@@ -2,7 +2,8 @@
 
 对每个指数（口径与各自 *_triangles.py / deanchor.py 完全一致）算四个读数：
 
-    基线年化     大底对数线性拟合的斜率（沪深300 为债锚本身的年化抬升速度）
+    基线年化     全样本 5% 分位回归（对数直线）的斜率——不挑低点，直线定在
+                 「历史上只有 5% 的交易日价格低于它」的位置（沪深300 为债锚本身的年化抬升速度）
     历史分位     当前「价格 / 基线 − 1」在过去全部交易日中的百分位，越低越便宜
     多久追上     价格原地不动，基线要涨多久才追上现价
     两年期望年化  假设两年内价格回到「历史 20% 分位」所在的位置：
@@ -55,15 +56,6 @@ def years(a, b):
     return (b - a).days / 365.25
 
 
-def fit_line(xs, ys):
-    n = len(xs)
-    sx, sy = sum(xs), sum(ys)
-    sxx = sum(x * x for x in xs)
-    sxy = sum(x * y for x, y in zip(xs, ys))
-    b = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-    return (sy - b * sx) / n, b
-
-
 def cagr(first, last, span_years):
     if first <= 0 or span_years <= 0:
         return 0.0
@@ -87,26 +79,24 @@ def expect_2y(ann, gap, target_dev):
 
 
 # ------------------------------------------------------------------ 五个指数
-def analyze_triangle(mod, name, code, kind, scale):
+def analyze_triangle(mod, name, code, kind, scale, prec=0):
     """按子脚本自己的规则（拟合用哪些低点、分位从哪天起算）算读数。"""
     if kind == "cni":                       # 国证：load() 给 2 元组，自己再顺延
         data, live = mod.fill_live(mod.load())
         series = [(d, v) for d, v in data]
+    elif kind == "fund":                    # 场外基金净值：load() 已是 [(date, nav)]，没有盘中顺延
+        live = None
+        series = [(d, v) for d, v in mod.load()]
     else:                                   # 标普：load() 已含 fill_live，返回 4 元组
         rows, live = mod.load()
         series = [(d, tr * scale) for d, _nav, _cum, tr in rows]
 
     t0 = series[0][0]
     last_date, last_close = series[-1]
-    close = dict(series)
 
-    lows = getattr(mod, "FIT_LOWS", None) or [d for d, k in mod.TURNS if k == "low"]
-    pct_start = datetime.strptime(lows[0] if getattr(mod, "FIT_LOWS", None)
-                                  else mod.TURNS[0][0], "%Y-%m-%d")
-
-    xs = [years(t0, datetime.strptime(d, "%Y-%m-%d")) for d in lows]
-    ys = [math.log(close[datetime.strptime(d, "%Y-%m-%d")]) for d in lows]
-    a, b = fit_line(xs, ys)
+    # 五个子脚本现在都是同一口径：全样本 5% 分位回归（不挑低点）
+    a, b = mod.fit_baseline(series)
+    pct_start = series[0][0]
     ann = math.exp(b) - 1.0
 
     def line_at(d):
@@ -125,7 +115,7 @@ def analyze_triangle(mod, name, code, kind, scale):
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
         "target": quantile(dev_hist, TARGET_Q),
         "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
-        "live": live, "note": "", "prec": 0,
+        "live": live, "note": "", "prec": prec,
     }
 
 
@@ -239,24 +229,25 @@ def main():
             pass
 
     specs = [
-        ("国证价值100", "980081", Path("价值100") / "value100_triangles.py", "cni", 1.0),
-        ("国证成长100", "980080", Path("成长100") / "growth100_triangles.py", "cni", 1.0),
-        ("标普大盘红利", "SPCLLHCP", Path("标普大盘红利") / "spc50_triangles.py", "tr", 1000.0),
-        ("标普红利机会", "SPCSCDVP", Path("标普红利机会") / "spdiv_triangles.py", "tr", 1000.0),
+        ("国证价值100", "980081", Path("价值100") / "value100_triangles.py", "cni", 1.0, 0),
+        ("国证成长100", "980080", Path("成长100") / "growth100_triangles.py", "cni", 1.0, 0),
+        ("标普大盘红利", "SPCLLHCP", Path("标普大盘红利") / "spc50_triangles.py", "tr", 1000.0, 0),
+        ("标普红利机会", "SPCSCDVP", Path("标普红利机会") / "spdiv_triangles.py", "tr", 1000.0, 0),
+        # 场外基金：净值本身就是价格，不放大；小数位给 3 位（1.0000 起，现在 2.904）
+        ("标普全球医疗", "000369", Path("标普全球医疗") / "spmed_triangles.py", "fund", 1.0, 3),
     ]
 
     results = []
-    for i, (name, code, rel, kind, scale) in enumerate(specs):
+    for i, (name, code, rel, kind, scale, prec) in enumerate(specs):
         mod = _import(f"_idx{i}", rel)
-        results.append(analyze_triangle(mod, name, code, kind, scale))
-    results.append(analyze_cs300())
+        results.append(analyze_triangle(mod, name, code, kind, scale, prec))
 
     head = ["指数", "代码", "数据截至\t\t", "现价\t", "基线年化  ", "较基线  ", "历史分位   ",
             "多久追上", "两年期望年化"]
     rows = []
     for r in results:
         rows.append([
-            r["name"], r["code"], r["date"].isoformat(), f"{r['price']:,.0f}",
+            r["name"], r["code"], r["date"].isoformat(), f"{r['price']:,.{r['prec']}f}",
             f"{r['ann']:+.1%}", f"{r['gap']:+.1%}", f"{r['pct']:.0f}%",
             fmt_catch(r), f"{r['expect']:+.1%}",
         ])
@@ -275,7 +266,9 @@ def main():
         print(_pad("", 1) + "  ".join(
             _pad(v, widths[i], right=i not in left) for i, v in enumerate(row)))
     print(line)
-    print("  分位越低越便宜（偏离历史区间的相对位置）；基线年化是拟合出来的，会随新低点小幅漂移。")
+    print("  分位越低越便宜（偏离历史区间的相对位置）；五个指数的基线口径已统一为"
+          "「全样本 5% 分位回归」——直线定在")
+    print("  「历史上只有 5% 的交易日低于它」的位置，不挑低点，所以换哪个低点都不影响结论。")
     print("  两年期望年化 = (1+年化)×√((1+20%分位偏离)/(1+较基线)) − 1，即「假设两年内回到历史 20% 分位」；")
     print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
 

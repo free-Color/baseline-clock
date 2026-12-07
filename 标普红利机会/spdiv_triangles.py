@@ -13,6 +13,7 @@
 
 画法与价值100一致：对数坐标、大底基线、底→顶→底虚线三角形、每轮下跌背景色，
 外加「偏离历史分位」与「追平时间」（价格不动、基线多久追上现价）。
+基线：全样本 5% 分位回归的对数直线（不挑低点）。
 
 依赖：matplotlib。数据：同目录 spdiv_501029_tr.csv（缺失自动联网抓取）。
 运行：python spdiv_triangles.py
@@ -55,8 +56,9 @@ TURNS = [("2018-10-18", "low"), ("2022-04-06", "high"), ("2022-10-31", "low"),
          ("2024-05-29", "high"), ("2024-09-13", "low"), ("2026-02-11", "high"),
          ("2026-06-30", "low")]
 
-# 基线用的低点（四个三角形底，最后一个未确认）
-FIT_LOWS = ["2018-10-18", "2022-10-31", "2024-09-13", "2026-06-30"]
+# 基线的口径：全样本「5% 分位回归」的对数直线（旧做法是拿四个三角形底做最小二乘）。
+# 现在不挑点——直线定在「历史上只有 5% 的交易日价格低于它」的位置。
+BASE_Q = 0.05
 
 # 每个三角形的下跌阶段（背景色）
 DROPS = [("2018-01-26", "2018-10-18"), ("2022-04-06", "2022-10-31"),
@@ -323,13 +325,43 @@ def years(a, b):
     return (b - a).days / 365.25
 
 
-def fit_line(xs, ys):
-    n = len(xs)
-    sx, sy = sum(xs), sum(ys)
-    sxx = sum(x * x for x in xs)
-    sxy = sum(x * y for x, y in zip(xs, ys))
-    b = (n * sxy - sx * sy) / (n * sxx - sx * sx)
-    return (sy - b * sx) / n, b
+def fit_quantile(xs, ys, q=BASE_Q):
+    """一次项分位回归：返回 (截距 a, 斜率 b)，使残差 y − a − b·x 的 q 分位落在 0。
+
+    给定斜率，最优截距就是残差的经验 q 分位；所以只对斜率做一维搜索——
+    目标函数是凸的分段线性函数，黄金分割够用，不依赖 statsmodels。
+    """
+    def solve(b):
+        r = sorted(y - b * x for x, y in zip(xs, ys))
+        n = len(r)
+        pos = q * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        a = r[lo] + (r[hi] - r[lo]) * (pos - lo)
+        return a, sum((ri - a) * (q - (1.0 if ri < a else 0.0)) for ri in r)
+
+    lo, hi = 0.0, 0.30
+    gr = (math.sqrt(5) - 1) / 2
+    c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
+    fc, fd = solve(c)[1], solve(d)[1]
+    for _ in range(60):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - gr * (hi - lo)
+            fc = solve(c)[1]
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + gr * (hi - lo)
+            fd = solve(d)[1]
+    b = (lo + hi) / 2
+    return solve(b)[0], b
+
+
+def fit_baseline(series):
+    """series: [(date, value)] → 基线 (截距 a, 斜率 b)，x 以首日为原点（年）。"""
+    t0 = series[0][0]
+    return fit_quantile([years(t0, d) for d, _ in series],
+                        [math.log(v) for _, v in series])
 
 
 def main():
@@ -343,9 +375,7 @@ def main():
     turns = [(dt.strptime(d, "%Y-%m-%d"), close[dt.strptime(d, "%Y-%m-%d")] * SCALE, k)
              for d, k in TURNS]
 
-    xs = [years(t0, dt.strptime(d, "%Y-%m-%d")) for d in FIT_LOWS]
-    ys = [math.log(close[dt.strptime(d, "%Y-%m-%d")] * SCALE) for d in FIT_LOWS]
-    a, b = fit_line(xs, ys)
+    a, b = fit_baseline([(d, v * SCALE) for d, v in data])
     ann = (math.exp(b) - 1) * 100
 
     def line_at(d):
@@ -356,8 +386,8 @@ def main():
     need = (line_today / last_close - 1) * 100
 
     # 距离基线（偏离）的历史百分位：逐日算 价格/基线−1，看当前值排在历史的第几百分位
-    # 起点用第一个拟合低点（2018-10），避免把基线外推段也算进分布
-    pct_start = dt.strptime(FIT_LOWS[0], "%Y-%m-%d")
+    # 起点用样本首日（基线本身就是全样本 5% 分位，没有「拟合起点」）
+    pct_start = data[0][0]
     dev_hist = [((v * SCALE) / line_at(d) - 1) * 100 for d, v in data if d >= pct_start]
     pct_rank = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
     dev_min, dev_max = min(dev_hist), max(dev_hist)
@@ -393,7 +423,7 @@ def main():
 
     ax.plot([x_left, x_right], [line_at(x_left), line_at(x_right)], color=C_FIT, lw=2.3,
             zorder=4, solid_capstyle="round",
-            label=f"{len(FIT_LOWS)} 个低点的对数线性拟合（年化 +{ann:.1f}%）")
+            label=f"5% 分位基线（全样本分位回归，年化 +{ann:.1f}%）")
 
     for d, v, kind in turns:
         if kind == "low":
