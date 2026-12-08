@@ -99,27 +99,50 @@ NAV_URL = "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFund
 SYMBOL = "000369"
 
 
+def fetch_page(page, num=100):
+    """抓一页累计净值，返回 ([(date, nav)], total_num)。
+
+    新浪接口按日期升序分页：page=1 是最早的 100 条，最后一页才是最新净值。
+    """
+    q = urllib.parse.urlencode({"symbol": SYMBOL, "datefrom": "2000-01-01",
+                                "dateto": "2030-12-31", "page": page, "num": num})
+    req = urllib.request.Request(NAV_URL + "?" + q, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        d = json.loads(r.read().decode("utf-8", "ignore"))["result"]["data"]
+    rows = []
+    for x in d["data"]:
+        try:
+            rows.append((dt.strptime(x["fbrq"][:10], "%Y-%m-%d"), float(x["ljjz"])))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return rows, int(d["total_num"])
+
+
 def fetch_full():
     """抓 000369 全部累计净值，返回 [(date, nav)]，按日期升序。"""
     out, page = {}, 1
     while True:
-        q = urllib.parse.urlencode({"symbol": SYMBOL, "datefrom": "2000-01-01",
-                                    "dateto": "2030-12-31", "page": page, "num": 100})
-        req = urllib.request.Request(NAV_URL + "?" + q, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            d = json.loads(r.read().decode("utf-8", "ignore"))["result"]["data"]
-        for x in d["data"]:
-            try:
-                out[dt.strptime(x["fbrq"][:10], "%Y-%m-%d")] = float(x["ljjz"])
-            except (KeyError, ValueError, TypeError):
-                continue
-        if page * 100 >= int(d["total_num"]) or not d["data"]:
+        rows, total = fetch_page(page)
+        for d, v in rows:
+            out[d] = v
+        if page * 100 >= total or not rows:
             break
         page += 1
         time.sleep(0.12)
     if len(out) < 500:
         raise ValueError(f"返回行数异常：{len(out)}")
     return sorted(out.items())
+
+
+def fetch_latest_date():
+    """只抓第 1 页（拿总数）和最后一页，返回远端最新日期。
+
+    31 页全量要 31 次请求 + 每页 0.12s 睡眠；判断「本地够不够新」只需要 2 次。
+    """
+    rows1, total = fetch_page(1)
+    last_page = (total + 99) // 100
+    rows = rows1 if last_page <= 1 else fetch_page(last_page)[0]
+    return max(d for d, _ in rows)
 
 
 def read_csv():
@@ -145,10 +168,19 @@ def load():
     """读本目录 CSV 并补齐最新净值：
 
     - 文件缺失或行数太少  → 全量抓（重试 3 次）
-    - 已有数据            → 再抓全量并合并（顺便修掉缺行/乱序）
+    - 已有数据            → 先探远端最新日期（2 次请求）；本地已经最新就跳过全量，
+                            否则再抓全量并合并（顺便修掉缺行/乱序）
     - 联网失败            → 只报警告，继续用本地数据（不会让脚本跑不起来）
     """
     local = read_csv() if CSV_PATH.exists() else []
+    if local:
+        try:
+            if fetch_latest_date() <= local[-1][0]:
+                print(f"数据已是最新（{local[-1][0].date()}，共 {len(local)} 行）")
+                return local
+        except Exception:  # noqa: BLE001
+            pass            # 探针失败就走下面的全量逻辑，那里有重试和本地回退
+
     last_err = ""
     for i in range(3):
         try:

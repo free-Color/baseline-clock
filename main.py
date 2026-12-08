@@ -15,6 +15,8 @@
 
 数据不重复抓取：直接复用各子脚本的 load() / fill_live()，因此联网更新、盘中顺延、
 断网回退本地 CSV 的行为与单独运行子脚本一致；子脚本的画图、写 CSV 都不执行。
+五个指数的抓取函数用线程池并发执行（每个指数一个线程，各写自己的 CSV，没有共享状态），
+总耗时约等于最慢的那一个，而不是五个相加。
 
 运行：python main.py
 输出：终端一张表 + 同目录 指数总表.csv（方便日后对比）
@@ -30,6 +32,7 @@ import math
 import os
 import sys
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -117,6 +120,14 @@ def analyze_triangle(mod, name, code, kind, scale, prec=0):
         "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
         "live": live, "note": "", "prec": prec,
     }
+
+
+def fetch_one(item):
+    """抓取并计算一个指数。每个指数独立导入自己的子脚本、写自己的 CSV，
+    彼此没有共享状态，所以可以丢进线程池并发跑。"""
+    i, (name, code, rel, kind, scale, prec) = item
+    mod = _import(f"_idx{i}", rel)
+    return analyze_triangle(mod, name, code, kind, scale, prec)
 
 
 def analyze_cs300():
@@ -237,10 +248,9 @@ def main():
         ("标普全球医疗", "000369", Path("标普全球医疗") / "spmed_triangles.py", "fund", 1.0, 3),
     ]
 
-    results = []
-    for i, (name, code, rel, kind, scale, prec) in enumerate(specs):
-        mod = _import(f"_idx{i}", rel)
-        results.append(analyze_triangle(mod, name, code, kind, scale, prec))
+    # 五个指数并行抓取：I/O 密集，线程直接重叠网络等待时间
+    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+        results = list(pool.map(fetch_one, enumerate(specs)))
 
     head = ["指数", "代码", "数据截至\t\t", "现价\t", "基线年化  ", "较基线  ", "历史分位   ",
             "多久追上", "两年期望年化"]
