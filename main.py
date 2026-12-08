@@ -1,4 +1,4 @@
-"""主文件：一屏看清五个指数现在的"贵不贵、值不值得等"。
+"""主文件：一屏看清各指数现在的"贵不贵、值不值得等"。
 
 对每个指数（口径与各自 *_triangles.py / deanchor.py 完全一致）算四个读数：
 
@@ -15,7 +15,7 @@
 
 数据不重复抓取：直接复用各子脚本的 load() / fill_live()，因此联网更新、盘中顺延、
 断网回退本地 CSV 的行为与单独运行子脚本一致；子脚本的画图、写 CSV 都不执行。
-五个指数的抓取函数用线程池并发执行（每个指数一个线程，各写自己的 CSV，没有共享状态），
+各指数的抓取函数用线程池并发执行（每个指数一个线程，各写自己的 CSV，没有共享状态），
 总耗时约等于最慢的那一个，而不是五个相加。
 
 运行：python main.py
@@ -81,13 +81,16 @@ def expect_2y(ann, gap, target_dev):
     return ((1.0 + ann) ** HORIZON * (1.0 + target_dev) / (1.0 + gap)) ** (1.0 / HORIZON) - 1.0
 
 
-# ------------------------------------------------------------------ 五个指数
+# ------------------------------------------------------------------ 各指数
 def analyze_triangle(mod, name, code, kind, scale, prec=0):
     """按子脚本自己的规则（拟合用哪些低点、分位从哪天起算）算读数。"""
     if kind == "cni":                       # 国证：load() 给 2 元组，自己再顺延
         data, live = mod.fill_live(mod.load())
         series = [(d, v) for d, v in data]
     elif kind == "fund":                    # 场外基金净值：load() 已是 [(date, nav)]，没有盘中顺延
+        live = None
+        series = [(d, v) for d, v in mod.load()]
+    elif kind == "csi":                     # 中证指数：load() 已是 [(date, close)]，收盘后即有数据
         live = None
         series = [(d, v) for d, v in mod.load()]
     else:                                   # 标普：load() 已含 fill_live，返回 4 元组
@@ -246,9 +249,11 @@ def main():
         ("标普红利机会", "SPCSCDVP", Path("标普红利机会") / "spdiv_triangles.py", "tr", 1000.0, 0),
         # 场外基金：净值本身就是价格，不放大；小数位给 3 位（1.0000 起，现在 2.904）
         ("标普全球医疗", "000369", Path("标普全球医疗") / "spmed_triangles.py", "fund", 1.0, 3),
+        # 中证指数：H21052 是 931052（国信价值）的全收益版本，含股息再投
+        ("中证国信价值全收益", "H21052", Path("国信价值") / "guosen_value.py", "csi", 1.0, 0),
     ]
 
-    # 五个指数并行抓取：I/O 密集，线程直接重叠网络等待时间
+    # 各指数并行抓取：I/O 密集，线程直接重叠网络等待时间
     with ThreadPoolExecutor(max_workers=len(specs)) as pool:
         results = list(pool.map(fetch_one, enumerate(specs)))
 
@@ -267,7 +272,7 @@ def main():
     line = "─" * (sum(w + 2 for w in widths) + 1)
 
     print()
-    print(f"  五个指数一览（截至 {max(r['date'] for r in results)}）")
+    print(f"  {len(results)} 个指数一览（截至 {max(r['date'] for r in results)}）")
     print(line)
     print(_pad("", 1) + "  ".join(
         _pad(h, widths[i], right=i not in left) for i, h in enumerate(head)))
@@ -276,9 +281,9 @@ def main():
         print(_pad("", 1) + "  ".join(
             _pad(v, widths[i], right=i not in left) for i, v in enumerate(row)))
     print(line)
-    print("  分位越低越便宜（偏离历史区间的相对位置）；五个指数的基线口径已统一为"
-          "「全样本 5% 分位回归」——直线定在")
-    print("  「历史上只有 5% 的交易日低于它」的位置，不挑低点，所以换哪个低点都不影响结论。")
+    print("  分位越低越便宜（偏离历史区间的相对位置）；基线口径为「5% 分位回归」——直线定在")
+    print("  「历史上只有 5% 的交易日低于它」的位置，不挑低点。国信价值额外剔除了 2008-09")
+    print("  跌到线下那 139 天（否则 2008 年 -70% 的坑会把整条线拽低），其余指数仍是全样本。")
     print("  两年期望年化 = (1+年化)×√((1+20%分位偏离)/(1+较基线)) − 1，即「假设两年内回到历史 20% 分位」；")
     print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
 
