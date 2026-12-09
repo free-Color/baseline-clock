@@ -12,6 +12,9 @@
 
                  也就是 (1 + 年化) × √((1 + 分位偏离) / (1 + 较基线)) − 1。
                  分位偏离取历史「价格 / 基线 − 1」序列的 20% 分位点，越低越苛刻。
+                 **例外**：当前分位 < 20% 时目标改为「当前分位」——此时价格已比
+                 20% 分位更低，再拿 20% 分位当目标就是假设上涨，会算出虚高；改用
+                 当前分位后期望年化≈基线年化。表格按这一列从高到低排序。
 
 数据不重复抓取：直接复用各子脚本的 load() / fill_live()，因此联网更新、盘中顺延、
 断网回退本地 CSV 的行为与单独运行子脚本一致；子脚本的画图、写 CSV 都不执行。
@@ -114,13 +117,18 @@ def analyze_triangle(mod, name, code, kind, scale, prec=0):
     dev_hist = [v / line_at(d) - 1.0 for d, v in series if d >= pct_start]
     pct = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
 
+    # 目标分位：正常取历史 20% 分位；当前已跌破 20%（更便宜）时改用当前分位，
+    # 否则「两年回到 20% 分位」会变成上涨假设，期望年化虚高（改用后结果≈基线年化）。
+    target_q = TARGET_Q if pct >= 20.0 else pct / 100.0
+    target = quantile(dev_hist, target_q)
+
     t_years = math.log(last_close / line_today) / b if last_close > line_today else 0.0
 
     return {
         "name": name, "code": code, "date": last_date.date(), "price": last_close,
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
-        "target": quantile(dev_hist, TARGET_Q),
-        "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
+        "target": target,
+        "expect": expect_2y(ann, gap, target),
         "live": live, "note": "", "prec": prec,
     }
 
@@ -178,11 +186,14 @@ def analyze_cs300():
 
     t_years = math.log(1.0 + gap) / math.log(1.0 + ann) if gap > 0 else 0.0
 
+    target_q = TARGET_Q if pct >= 20.0 else pct / 100.0
+    target = quantile(dev_hist, target_q)
+
     return {
         "name": "沪深300（债锚）", "code": "H00300", "date": d_last.date(), "price": trn,
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
-        "target": quantile(dev_hist, TARGET_Q),
-        "expect": expect_2y(ann, gap, quantile(dev_hist, TARGET_Q)),
+        "target": target,
+        "expect": expect_2y(ann, gap, target),
         "live": None, "note": "锚=1000×(债基/1000)^1.4437", "prec": 0,
     }
 
@@ -250,12 +261,15 @@ def main():
         # 场外基金：净值本身就是价格，不放大；小数位给 3 位（1.0000 起，现在 2.904）
         ("标普全球医疗", "000369", Path("标普全球医疗") / "spmed_triangles.py", "fund", 1.0, 3),
         # 中证指数：H21052 是 931052（国信价值）的全收益版本，含股息再投
-        ("中证国信价值全收益", "H21052", Path("国信价值") / "guosen_value.py", "csi", 1.0, 0),
+        ("中证国信价值", "H21052", Path("国信价值") / "guosen_value.py", "csi", 1.0, 0),
     ]
 
     # 各指数并行抓取：I/O 密集，线程直接重叠网络等待时间
     with ThreadPoolExecutor(max_workers=len(specs)) as pool:
         results = list(pool.map(fetch_one, enumerate(specs)))
+
+    # 按两年期望年化降序；分位<20% 的已在 analyze 里把目标分位改成当前分位（≈基线年化）
+    results.sort(key=lambda r: r["expect"], reverse=True)
 
     head = ["指数", "代码", "数据截至\t\t", "现价\t", "基线年化  ", "较基线  ", "历史分位   ",
             "多久追上", "两年期望年化"]
@@ -285,6 +299,7 @@ def main():
     print("  「历史上只有 5% 的交易日低于它」的位置，不挑低点。国信价值额外剔除了 2008-09")
     print("  跌到线下那 139 天（否则 2008 年 -70% 的坑会把整条线拽低），其余指数仍是全样本。")
     print("  两年期望年化 = (1+年化)×√((1+20%分位偏离)/(1+较基线)) − 1，即「假设两年内回到历史 20% 分位」；")
+    print("  分位<20% 时目标改用当前分位（价格已比 20% 分位更低，否则会算出虚高），结果≈基线年化；")
     print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
 
     live_note = [f"{r['name']}：盘中/成交价顺延" for r in results if r["live"]]
