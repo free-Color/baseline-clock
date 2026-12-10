@@ -114,13 +114,22 @@ def analyze_triangle(mod, name, code, kind, scale, prec=0):
     line_today = line_at(last_date)
     gap = last_close / line_today - 1.0
 
-    dev_hist = [v / line_at(d) - 1.0 for d, v in series if d >= pct_start]
+    # 偏离序列与拟合/分位口径一致：模块若提供 _kept_series（国信价值剔除 2008-09
+    # 跌到线下的点），就用剔除后的样本；其余指数用全样本。
+    kept = mod._kept_series(series) if hasattr(mod, "_kept_series") else series
+    dev_hist = [v / line_at(d) - 1.0 for d, v in kept if d >= pct_start]
     pct = 100.0 * sum(1 for x in dev_hist if x <= gap) / len(dev_hist)
 
     # 目标分位：正常取历史 20% 分位；当前已跌破 20%（更便宜）时改用当前分位，
     # 否则「两年回到 20% 分位」会变成上涨假设，期望年化虚高（改用后结果≈基线年化）。
     target_q = TARGET_Q if pct >= 20.0 else pct / 100.0
     target = quantile(dev_hist, target_q)
+
+    # 潜在亏损：价格跌回历史最低偏离位置（价格/基线−1 的最小值），并把回撤
+    # 期间基线还在涨的部分折进去（默认按一个月），得到从当前价起的最大亏损。
+    dev_min = min(dev_hist)
+    month_g = (1.0 + ann) ** (1.0 / 12.0) - 1.0
+    pot_loss = (1.0 + dev_min) * (1.0 + month_g) / (1.0 + gap) - 1.0
 
     t_years = math.log(last_close / line_today) / b if last_close > line_today else 0.0
 
@@ -129,6 +138,7 @@ def analyze_triangle(mod, name, code, kind, scale, prec=0):
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
         "target": target,
         "expect": expect_2y(ann, gap, target),
+        "dev_min": dev_min, "pot_loss": pot_loss,
         "live": live, "note": "", "prec": prec,
     }
 
@@ -189,11 +199,16 @@ def analyze_cs300():
     target_q = TARGET_Q if pct >= 20.0 else pct / 100.0
     target = quantile(dev_hist, target_q)
 
+    dev_min = min(dev_hist)
+    month_g = (1.0 + ann) ** (1.0 / 12.0) - 1.0
+    pot_loss = (1.0 + dev_min) * (1.0 + month_g) / (1.0 + gap) - 1.0
+
     return {
         "name": "沪深300（债锚）", "code": "H00300", "date": d_last.date(), "price": trn,
         "ann": ann, "gap": gap, "pct": pct, "catch_years": t_years,
         "target": target,
         "expect": expect_2y(ann, gap, target),
+        "dev_min": dev_min, "pot_loss": pot_loss,
         "live": None, "note": "锚=1000×(债基/1000)^1.4437", "prec": 0,
     }
 
@@ -271,14 +286,14 @@ def main():
     # 按两年期望年化降序；分位<20% 的已在 analyze 里把目标分位改成当前分位（≈基线年化）
     results.sort(key=lambda r: r["expect"], reverse=True)
 
-    head = ["指数", "代码", "数据截至\t\t", "现价\t", "基线年化  ", "较基线  ", "历史分位   ",
-            "多久追上", "两年期望年化"]
+    head = ["指数", "代码", "数据截至\t", "现价\t\t", "基线年化\t", "较基线\t", "历史分位\t",
+            "多久追上\t", "两年期望年化", "潜在最大亏损"]
     rows = []
     for r in results:
         rows.append([
             r["name"], r["code"], r["date"].isoformat(), f"{r['price']:,.{r['prec']}f}",
             f"{r['ann']:+.1%}", f"{r['gap']:+.1%}", f"{r['pct']:.0f}%",
-            fmt_catch(r), f"{r['expect']:+.1%}",
+            fmt_catch(r), f"{r['expect']:+.1%}", f"{r['pot_loss']:+.1%}",
         ])
 
     widths = [max(_w(h), *(_w(row[i]) for row in rows)) for i, h in enumerate(head)]
@@ -301,6 +316,7 @@ def main():
     print("  两年期望年化 = (1+年化)×√((1+20%分位偏离)/(1+较基线)) − 1，即「假设两年内回到历史 20% 分位」；")
     print("  分位<20% 时目标改用当前分位（价格已比 20% 分位更低，否则会算出虚高），结果≈基线年化；")
     print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
+    print("  潜在亏损 = 跌回历史最低偏离（价格/基线−1 的最小值）、并计入回撤期间基线一个月涨幅后的亏损幅度。")
 
     live_note = [f"{r['name']}：盘中/成交价顺延" for r in results if r["live"]]
     if live_note:
@@ -309,11 +325,11 @@ def main():
     with OUT_CSV.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["date", "name", "code", "price", "baseline_ann", "vs_baseline",
-                    "percentile", "catch_years", "expect_2y"])
+                    "percentile", "catch_years", "expect_2y", "potential_loss"])
         for r in results:
             w.writerow([r["date"], r["name"], r["code"], f"{r['price']:.2f}",
                         f"{r['ann']:.6f}", f"{r['gap']:.6f}", f"{r['pct']:.1f}",
-                        f"{r['catch_years']:.4f}", f"{r['expect']:.6f}"])
+                        f"{r['catch_years']:.4f}", f"{r['expect']:.6f}", f"{r['pot_loss']:.6f}"])
     print(f"\n已写入 {OUT_CSV.name}")
 
 
