@@ -75,7 +75,7 @@ C_TXT = "#3a3a3a"
 
 
 # ------------------------------------------------------------------ 取数
-def _get(params, timeout=120, retries=3):
+def _get(params, timeout=8, retries=2):
     full = f"{API}?{urllib.parse.urlencode(params)}"
     last = None
     for i in range(retries):
@@ -85,7 +85,7 @@ def _get(params, timeout=120, retries=3):
                 return r.read().decode("utf-8", "ignore")
         except Exception as e:  # noqa: BLE001
             last = e
-            time.sleep(1.5 * (i + 1))
+            time.sleep(0.5 * (i + 1))
     raise last
 
 
@@ -105,6 +105,65 @@ def fetch_range(start, end):
         if d and c is not None:
             out[d] = float(c)
     return out
+
+
+# 实时点位：腾讯行情（GBK 文本）。H21052 是中证官网编码，腾讯没有；
+# 用跟踪它的 ETF（512040 价值ETF富国，标的即中证国信价值 931052）
+# 当日涨跌幅折算指数点位，口径与价值100、成长100 相同。
+QUOTE_SYMBOLS = ["sh512040"]
+QUOTE_URL = "https://qt.gtimg.cn/q={}"
+QUOTE_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"}
+
+
+def fetch_quote():
+    """腾讯实时行情（ETF 代理），返回 (code, date, price, prev_close, hhmm)；失败抛异常。"""
+    last_err = None
+    for code in QUOTE_SYMBOLS:
+        try:
+            req = urllib.request.Request(QUOTE_URL.format(code), headers=QUOTE_HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                txt = r.read().decode("gbk", "ignore")
+            if '"' not in txt:
+                raise ValueError("腾讯接口无数据")
+            f = txt.split('"')[1].split("~")
+            if len(f) < 33 or not f[3] or not f[4]:
+                raise ValueError("腾讯接口无数据")
+            price, prev = float(f[3]), float(f[4])
+            if price <= 0 or prev <= 0:
+                raise ValueError("腾讯行情价格异常")
+            d = dt.strptime(f[30][:8], "%Y%m%d").date()
+            return code, d, price, prev, f[30][8:12]
+        except Exception as e:  # noqa: BLE001
+            last_err = f"{code}: {type(e).__name__}: {e}"
+    raise ValueError(last_err or "腾讯接口无数据")
+
+
+def fill_live(rows):
+    """日线还没更新到当天时，用腾讯行情（ETF 涨跌幅）把序列顺延到当天。
+
+    返回 (rows, live_info or None)。
+    """
+    last_d, last_close = rows[-1][0].date(), rows[-1][1]
+    try:
+        code, qd, etf, prev, qt = fetch_quote()
+    except Exception as e:  # noqa: BLE001
+        print(f"[警告] 实时点位获取失败（{type(e).__name__}: {e}），只用日线")
+        return rows, None
+    if qd <= last_d:
+        return rows, None
+    if (qd - last_d).days > 5:
+        print(f"[警告] 日线停在 {last_d}，实时已是 {qd}（隔 {(qd - last_d).days} 天），跳过顺延，先补日线")
+        return rows, None
+
+    chg = etf / prev - 1
+    qp = last_close * (1 + chg)          # ETF 涨跌幅折算成指数点位
+    out = list(rows) + [(dt(qd.year, qd.month, qd.day), qp)]
+    live = {"date": qd, "price": qp, "time": qt, "nav_date": last_d,
+            "days": 1, "intraday": qt < "1500", "proxy": code[-6:]}
+    tag = "盘中" if live["intraday"] else "收盘价（日线未出）"
+    print(f"日线截至 {last_d}，用腾讯 {code[-6:]} {etf:.3f}（{chg:+.2%}）折算，"
+          f"顺延 1 天：{qd} {tag} {qp:,.2f}")
+    return out, live
 
 
 def read_csv():
@@ -135,21 +194,39 @@ def load():
         print(f"已保存 {CSV_PATH.name}（{len(data)} 行，截至 {max(data)}）")
     else:
         last = max(local)
-        start = (dt.strptime(last, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
-        end = (date.today() + timedelta(days=3650)).strftime("%Y-%m-%d")
-        try:
-            recent = fetch_range(start, end)
-            data = dict(local)
-            data.update(recent)
-            write_csv(data)
-            added = len([d for d in data if d > last])
-            if added:
-                print(f"数据更新：补 {added} 个交易日 → 共 {len(data)} 行（截至 {max(data)}）")
-            else:
-                print(f"数据已是最新（{last}，共 {len(data)} 行）")
-        except Exception as e:  # noqa: BLE001
-            print(f"[警告] 联网检查失败（{type(e).__name__}: {e}），改用本地数据，截至 {last}")
+        now = dt.now()
+        tmin = now.hour * 60 + now.minute
+        in_session = now.weekday() < 5 and 9 * 60 + 30 <= tmin < 15 * 60
+        fresh_enough = last >= (date.today() - timedelta(days=3)).isoformat()
+        # 盘中（9:30–15:00）数据还在变，必须联网取最新；盘后当天收盘价已定、
+        # 盘前/周末本地就是最近数据时，才用缓存，避免对中证接口高频请求。
+        # 盘中本地只缺今天时也不请求中证接口，今天由 ETF(512040) 折算补齐；
+        # 缺得更多才联网。收盘后当天收盘价已定、盘前/周末本地就是最近数据时同样用缓存。
+        settled = (in_session and fresh_enough) or (
+            not in_session and (
+                (tmin >= 15 * 60 and last >= date.today().isoformat())
+                or ((tmin < 9 * 60 + 30 or now.weekday() >= 5) and fresh_enough)
+            )
+        )
+        if settled:
             data = local
+            print(f"数据已是最新（{last}，共 {len(local)} 行）")
+        else:
+            start = (dt.strptime(last, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+            end = (date.today() + timedelta(days=3650)).strftime("%Y-%m-%d")
+            try:
+                recent = fetch_range(start, end)
+                data = dict(local)
+                data.update(recent)
+                write_csv(data)
+                added = len([d for d in data if d > last])
+                if added:
+                    print(f"数据更新：补 {added} 个交易日 → 共 {len(data)} 行（截至 {max(data)}）")
+                else:
+                    print(f"数据已是最新（{last}，共 {len(data)} 行）")
+            except Exception as e:  # noqa: BLE001
+                print(f"[警告] 联网检查失败（{type(e).__name__}: {e}），改用本地数据，截至 {last}")
+                data = local
 
     series = [(dt.strptime(d, "%Y-%m-%d"), c) for d, c in sorted(data.items())]
     # 丢掉与后一条断层超过 1 年的孤立起点（H21052 的 2000-01-01 基日只有一条）
@@ -178,7 +255,7 @@ def fit_quantile(xs, ys, q=BASE_Q):
     gr = (math.sqrt(5) - 1) / 2
     c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
     fc, fd = solve(c)[1], solve(d)[1]
-    for _ in range(60):
+    for _ in range(40):
         if fc < fd:
             hi, d, fd = d, c, fc
             c = hi - gr * (hi - lo)
@@ -191,11 +268,17 @@ def fit_quantile(xs, ys, q=BASE_Q):
     return solve(b)[0], b
 
 
+_MASK_CACHE = {}
+
+
 def _iter_mask(series):
     """迭代剔除 DROP_WINDOW 内跌到拟合线以下的点；返回保留掩码。
 
     先全样本拟合，把窗口内低于线的点去掉再拟合，直到窗口内没有线下点。
     """
+    key = (series[0][0], series[-1][0], len(series))
+    if key in _MASK_CACHE:
+        return _MASK_CACHE[key]
     t0 = series[0][0]
     xs = [years(t0, d) for d, _ in series]
     ys = [math.log(v) for _, v in series]
@@ -209,6 +292,7 @@ def _iter_mask(series):
         if new == mask:
             break
         mask = new
+    _MASK_CACHE[key] = mask
     return mask
 
 

@@ -251,7 +251,7 @@ def fit_quantile(xs, ys, q=BASE_Q):
     gr = (math.sqrt(5) - 1) / 2
     c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
     fc, fd = solve(c)[1], solve(d)[1]
-    for _ in range(60):
+    for _ in range(40):
         if fc < fd:
             hi, d, fd = d, c, fc
             c = hi - gr * (hi - lo)
