@@ -60,7 +60,7 @@ BASE_Q = 0.05
 C_LINE = "#2f5d8a"
 C_RED = "#c00000"
 C_FIT = "#8b0000"
-C_PEAK = "#4d4d4d"
+C_PEAK = "#4d4d4d"  
 C_ZIG = "#8f98a3"
 C_GRID = "#d9d9d9"
 C_TXT = "#3a3a3a"
@@ -76,9 +76,11 @@ API = "http://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat"
 # 980081 是国证自有编码，腾讯只覆盖交易所挂牌的指数（399xxx），没有 980081；
 # 因此用跟踪同一指数的 ETF 当日涨跌幅折算成指数点位：
 #     今日点位 ≈ 最后一个收盘 × (1 + ETF 涨跌幅)
-# 候选按跟踪偏差排序（近 3 个月日涨跌幅 vs 指数 MAE：159263 约 0.13%、159096 约 0.12%），
+# 候选按跟踪偏差排序（近 3 个月日涨跌幅 vs 指数 MAE：159096 约 0.12%、159263 约 0.13%），
 # 取第一只取数成功的；日线口径仍是国证官网收盘。
-QUOTE_SYMBOLS = ["sz159263", "sz159096", "sz159037", "sz158001"]
+# 12-14：159263（易方达）在 12-11 指数调仓后掉队约 1 个点，持仓已换 158043（南方，同指数），
+# 折算首选改 158043，159263 降为兜底。
+QUOTE_SYMBOLS = ["sz158043", "sz159096", "sz159263", "sz159037", "sz158001"]
 QUOTE_URL = "https://qt.gtimg.cn/q={}"
 QUOTE_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"}
 
