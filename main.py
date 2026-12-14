@@ -84,6 +84,26 @@ def expect_2y(ann, gap, target_dev):
     return ((1.0 + ann) ** HORIZON * (1.0 + target_dev) / (1.0 + gap)) ** (1.0 / HORIZON) - 1.0
 
 
+def _clamp01(x):
+    return 0.0 if x < 0.0 else 1.0 if x > 1.0 else x
+
+
+def score(r):
+    """买入评级（0~100，分高 = 对现在买入有利）——收益和亏损是大头：
+
+        收益 50  两年期望年化   ≤0% 得 0，≥15% 得 50，中间线性
+        亏损 30  潜在最大亏损   0 得 30，≤−40% 得 0，中间线性
+        便宜 20  历史分位       ≤10% 得 20，≥60% 得 0，中间线性
+
+    基线年化不再单独计分（它已包含在两年期望年化里）；较基线、多久追上
+    只展示，不参与评分。返回（收益分, 亏损分, 便宜分, 总分）。
+    """
+    s_ret = round(50.0 * _clamp01(r["expect"] / 0.15))
+    s_loss = round(30.0 * _clamp01(1.0 + r["pot_loss"] / 0.40))
+    s_pct = round(20.0 * _clamp01((0.60 - r["pct"] / 100.0) / 0.50))
+    return s_ret, s_loss, s_pct, s_ret + s_loss + s_pct
+
+
 # ------------------------------------------------------------------ 各指数
 def analyze_triangle(mod, name, code, kind, scale, prec=0):
     """按子脚本自己的规则（拟合用哪些低点、分位从哪天起算）算读数。"""
@@ -287,13 +307,15 @@ def main():
     results.sort(key=lambda r: r["expect"], reverse=True)
 
     head = ["指数", "代码", "数据截至\t", "现价\t\t", "基线年化\t", "较基线\t", "历史分位\t",
-            "多久追上\t", "两年期望年化", "潜在最大亏损"]
+            "多久追上", "两年期望年化", "潜在最大亏损", "买入评级"]
     rows = []
     for r in results:
+        s_ret, s_loss, s_pct, total = score(r)
         rows.append([
             r["name"], r["code"], r["date"].isoformat(), f"{r['price']:,.{r['prec']}f}",
             f"{r['ann']:+.1%}", f"{r['gap']:+.1%}", f"{r['pct']:.0f}%",
             fmt_catch(r), f"{r['expect']:+.1%}", f"{r['pot_loss']:+.1%}",
+            f"{total}（收{s_ret}/亏{s_loss}/便{s_pct}）",
         ])
 
     widths = [max(_w(h), *(_w(row[i]) for row in rows)) for i, h in enumerate(head)]
@@ -317,6 +339,10 @@ def main():
     print("  分位<20% 时目标改用当前分位（价格已比 20% 分位更低，否则会算出虚高），结果≈基线年化；")
     print("  「多久追上」仍按回到基线算（追平 ≤ 2 年 ⇔ 回到基线的期望年化 ≥ 0）。沪深300 的基线是债锚，年化取锚抬升速度。")
     print("  潜在亏损 = 跌回历史最低偏离（价格/基线−1 的最小值）、并计入回撤期间基线一个月涨幅后的亏损幅度。")
+    print("  买入评级（0~100）= 收益 50（两年期望年化 ≤0%→0、≥15%→50，线性）"
+          "+ 亏损 30（潜在最大亏损 0→30、≤−40%→0，线性）"
+          "+ 便宜 20（历史分位 ≤10%→20、≥60%→0，线性）；括号内是三项分解。")
+    print("  基线年化不单独计分（已在两年期望年化里）；较基线、多久追上只展示，不重复计权。")
 
     live_note = [f"{r['name']}：盘中/成交价顺延" for r in results if r["live"]]
     if live_note:
@@ -325,11 +351,14 @@ def main():
     with OUT_CSV.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["date", "name", "code", "price", "baseline_ann", "vs_baseline",
-                    "percentile", "catch_years", "expect_2y", "potential_loss"])
+                    "percentile", "catch_years", "expect_2y", "potential_loss",
+                    "score_return", "score_loss", "score_pct", "score_total"])
         for r in results:
+            s_ret, s_loss, s_pct, total = score(r)
             w.writerow([r["date"], r["name"], r["code"], f"{r['price']:.2f}",
                         f"{r['ann']:.6f}", f"{r['gap']:.6f}", f"{r['pct']:.1f}",
-                        f"{r['catch_years']:.4f}", f"{r['expect']:.6f}", f"{r['pot_loss']:.6f}"])
+                        f"{r['catch_years']:.4f}", f"{r['expect']:.6f}", f"{r['pot_loss']:.6f}",
+                        f"{s_ret}", f"{s_loss}", f"{s_pct}", f"{total}"])
     print(f"\n已写入 {OUT_CSV.name}")
 
 
